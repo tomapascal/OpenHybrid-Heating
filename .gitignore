@@ -1,0 +1,11 @@
+secrets.yaml
+**/secrets.yaml
+.env
+.env.*
+!.env.example
+.storage/
+.esphome/
+*.log
+*.key
+*.pem
+__pycache__/
