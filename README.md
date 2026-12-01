@@ -2,7 +2,7 @@
 
 Open-source, local-first hybrid heating management for Home Assistant.
 
-**Status: early-stage development and real-world experimentation.** This repository documents the project and its planned implementation; it is not yet a production-ready integration.
+**Status: early-stage development and real-world experimentation.** This repository includes a sanitized real-world ESPHome configuration and register inventory; it is not yet a production-ready integration.
 
 ## Purpose
 
@@ -30,6 +30,8 @@ Residential heating equipment from different manufacturers often lacks a common 
 - [Architecture](docs/architecture.md)
 - [Modbus and COP research](docs/modbus-cop.md)
 - [Roadmap](ROADMAP.md)
+- [ESPHome reference firmware](esphome/README.md)
+- [GTW-08 register inventory (94 distinct addresses)](docs/gtw08-registers.md)
 - [Configuration examples](examples/README.md)
 - [Security](SECURITY.md)
 
