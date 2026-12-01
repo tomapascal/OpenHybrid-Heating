@@ -1,0 +1,1563 @@
+# Reference firmware snapshot — sanitized, not a turnkey configuration.
+# WARNING: includes Modbus writes and automatic fallback. Review before flashing.
+# See README.md in this directory.
+# =============================================================================
+#  PAC De Dietrich Alizio MIV-S 11-16/H  —  lecture via passerelle GTW-08
+#  ESP32 + transceiver RS485  →  Modbus RTU  →  Home Assistant (API native)
+# -----------------------------------------------------------------------------
+#  Registres issus du mapping officiel GTW-08 (feuilles Boiler(Appliance),
+#  MainControlMonitoring, Hybrid) + fichier de mapping installateur fourni
+#  par De Dietrich pour ce modèle. Adresses en DECIMAL.
+#
+#  2026-09-11 — Diagnostic temperature exterieure (registre 384 / AM027) :
+#  adresse et cablage confirmes corrects (sonde sur le mur nord, 2 fils
+#  raccordes sur le bornier "T Out" de la carte, ecran PAC affichant une
+#  valeur reelle en direct). Suppression des ~35 blocs SCAN et des 4 faux
+#  registres "temp exterieure zone X" qui saturaient le bus RS485.
+#
+#  2026-09-27 — Premier retour d'exploitation et relecture du mapping :
+#  * HP061 (mode hybride, 464) = 0 "aucun" : HP054 (472) est sans effet.
+#  * 402 est AM036 (fumees) ; le retour AM018 (401) n'est pas publie :
+#    "Temperature retour" recopie HM002 (404).
+#  * Debit (410) et delta T (403/404) remontent : puissance thermique
+#    calculee ici.
+#
+#  2026-09-28 — Pilotage de la PAC par la demande reelle des etages :
+#  * R-Bus, BL1 et BL2 sont shuntes : demande de chauffe permanente.
+#  * HA pilote AP016 (registre 500) selon la demande Netatmo.
+#  * Interrupteur maitre "Saison de chauffe" stocke SUR L'ESP + filet de
+#    securite : HA injoignable 15 min en saison -> l'ESP remet AP016 a ON.
+#
+#  2026-10-12 — Mesure electrique par Shelly Pro 3EM, nettoyage :
+#  * Le COP reel est desormais calcule dans HA (packages/cop_pac.yaml) :
+#    chaleur calculee ici / electricite mesuree par la Shelly.
+#  * SUPPRIMES, car jamais publies par cette PAC (PAC seule, sans hybride) :
+#    460 puissance instantanee, 462 COP instantane, 463 seuil COP bascule,
+#    413 puissance relative produite, 456 courant et 457 mode unite
+#    exterieure, et les copies 9201 / 9218 / 9230. Supprimes aussi la
+#    puissance electrique "estimee" et le COP calcule cote ESP.
+#  * SUPPRIMES : compteurs d'appoint AC018 (441) et AC019 (451). Version /H
+#    sans resistance : ces energies etaient fictives. "PAC Energie totale
+#    consommee" n'additionne plus que chauffage + ECS.
+#  2026-11-12 — Revue complete et test de 32 registres jamais lus :
+#  * AJOUTES (valides) : 458 consigne depart systeme, 459 vitesse circulateur,
+#    279/280 etats compresseur / circulateur / chauffage, 431 heures sous
+#    tension, 493 demarrages circulateur, 418 type de demande, 128/189 table
+#    de decouverte, 200 reset decouverte (ecriture manuelle uniquement).
+#  * VIDES, non conserves : 388, 414, 453, 454, 456, 457, 460, 483, 7600,
+#    7601, 21029 (456 et 460 vides meme compresseur en marche).
+#    439 et 443 doublent 433 et 445.
+#  * Le GTW-08 annonce 4 cartes mais 0 zone (registre 189).
+#  2026-11-13 — Reset de la table de decouverte du GTW-08 (registre 200 = 90) :
+#  1 zone trouvee ; 384 temperature exterieure, 385 mode saisonnier, 386 et
+#  les registres de zone remontent desormais. Si tout retombe a 255 / vide,
+#  refaire ce reset. AJOUT des registres de la zone 1 (1100-1105) et retest
+#  de 401, 413, 456, 457, 460 (capteurs RETEST, a supprimer s'ils restent vides).
+#  2026-11-17 — AUDIT, firmware 1 (diagnostic) : lectures BRUTES isolees de
+#  registres documentes jamais lus ou mal decodes (identification GTW-08 et
+#  cartes, bits d'etat 275-280, compteurs d'appoint 423-429 / 441 / 451,
+#  439 / 443, 456 / 457 / 460, COP 462-463 et 9230-9231, bloc 9200).
+#  Les capteurs RETEST du 13/11 sont remplaces par leur lecture brute.
+#  Ajout : puissance thermique signee (la non signee est conservee).
+
+#  2026-11-17 — AUDIT, firmware 2 : signal de vie HA -> ESP pour le filet de
+#  securite (voir FILET DE SECURITE) ; COP natif HM031 (462) converti.
+# =============================================================================
+
+substitutions:
+  device_name: pac-gtw08-s3
+  friendly: PAC De Dietrich
+  modbus_address: "100"        # adresse esclave du GTW-08 — à confirmer
+  uart_tx: GPIO17
+  uart_rx: GPIO18
+  rs485_de: GPIO6            # broche DE/RE du MAX485 (inutile si module auto-flow)
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly}
+
+# Waveshare ESP32-S3-POE-ETH-8DI-8RO : ESP32-S3-WROOM-1U-N16R8
+esp32:
+  board: esp32s3box
+  flash_size: 16MB
+  framework:
+    type: arduino
+
+psram:
+  mode: octal
+  speed: 80MHz
+logger:
+  level: DEBUG
+  baud_rate: 115200               # libère l'UART matériel pour le Modbus
+
+api:
+  reboot_timeout: 0s   # ESP32 autonome si HA est absent
+  # 2026-11-17 : signal de vie envoye chaque minute par l'automatisation HA
+  # "PAC — Signal de vie HA vers ESP32" (packages/chauffage_supervision.yaml),
+  # seulement si "PAC — Suit la demande des etages" est active.
+  actions:
+    - action: ha_heartbeat
+      then:
+        - lambda: 'id(dernier_signal_ha) = millis();'
+  encryption:
+    key: !secret pac_api_key
+
+ota:
+  - platform: esphome
+    password: !secret pac_ota_password
+
+# Ethernet PoE - exclusif avec le WiFi, qui est volontairement absent.
+ethernet:
+  type: W5500
+  clk_pin: GPIO15
+  mosi_pin: GPIO13
+  miso_pin: GPIO14
+  cs_pin: GPIO16
+  interrupt_pin: GPIO12
+
+text_sensor:
+  - platform: ethernet_info
+    ip_address:
+      name: "PAC Adresse IP"
+    mac_address:
+      name: "PAC Adresse MAC"
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Mode saisonnier"
+    address: 385                     # AM091 — ENUM8
+    register_type: holding
+    raw_encode: HEXBYTES
+    lambda: |-
+      uint8_t v = data[item->offset + 1];
+      switch (v) {
+        case 0: return std::string("Hiver");
+        case 1: return std::string("Hiver — hors gel");
+        case 2: return std::string("Été — bande neutre");
+        case 3: return std::string("Été");
+        default: return std::string("Inconnu (" + to_string(v) + ")");
+      }
+
+  # --- Mode hybride (HP061, 464) --------------------------------------------
+  #   0 : pas d'hybride
+  #   1 : hybride Cout -> seuil calcule par la PAC (HM032) ; HP054 ignore
+  #   2 : hybride Energie primaire -> seuil HP054 (472) utilise
+  #   3 : hybride CO2
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Mode hybride (HP061)"
+    address: 464                     # HP061 — ENUM8
+    reuse_previous_range: false
+    register_type: holding
+    raw_encode: HEXBYTES
+    lambda: |-
+      uint8_t v = data[item->offset + 1];
+      switch (v) {
+        case 0: return std::string("Aucun — pas d'arbitrage");
+        case 1: return std::string("Cout — seuil calcule (HM032)");
+        case 2: return std::string("Energie primaire — seuil HP054");
+        case 3: return std::string("CO2");
+        default: return std::string("Inconnu (" + to_string(v) + ")");
+      }
+
+  # --- Type d'appoint declare a la regulation (HP029, 482) ------------------
+  # Version /H sans resistance : la bonne valeur est 0 "Aucun appoint"
+  # (a regler au menu installateur). Conserve pour verifier la correction.
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type d'appoint (HP029)"
+    address: 482                     # HP029 — ENUM8, R/W (lu seulement ici)
+    register_type: holding
+    raw_encode: HEXBYTES
+    lambda: |-
+      uint8_t v = data[item->offset + 1];
+      switch (v) {
+        case 0: return std::string("Aucun appoint");
+        case 1: return std::string("Electrique 1 etage");
+        case 2: return std::string("Electrique 2 etages");
+        case 3: return std::string("Chaudiere");
+        default: return std::string("Inconnu (" + to_string(v) + ")");
+      }
+
+  # --- Fonction de l'entree de blocage 1 (AP001, 476) -----------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Fonction entree blocage 1 (AP001)"
+    address: 476                     # AP001 — ENUM8, R/W (lu seulement ici)
+    register_type: holding
+    raw_encode: HEXBYTES
+    lambda: |-
+      uint8_t v = data[item->offset + 1];
+      switch (v) {
+        case 0: return std::string("Non utilisee");
+        case 1: return std::string("Blocage total");
+        case 2: return std::string("Blocage partiel");
+        case 3: return std::string("Verrouillage reset utilisateur");
+        case 4: return std::string("Appoint delaisse");
+        case 5: return std::string("Generateur delaisse");
+        case 6: return std::string("Generateur et appoint delaisses");
+        default: return std::string("Autre (" + to_string(v) + ")");
+      }
+
+# Serveur web local : lire l'etat et les logs de la carte en HTTP.
+web_server:
+  port: 80
+  version: 2
+
+# -----------------------------------------------------------------------------
+#  Bus RS485
+# -----------------------------------------------------------------------------
+uart:
+  id: uart_modbus
+  tx_pin: ${uart_tx}
+  rx_pin: ${uart_rx}
+  baud_rate: 9600
+  stop_bits: 1
+  parity: NONE
+
+modbus:
+  id: modbus_gtw08
+  uart_id: uart_modbus
+  # flow_control_pin: ${rs485_de}
+
+modbus_controller:
+  - id: gtw08
+    address: ${modbus_address}
+    modbus_id: modbus_gtw08
+    setup_priority: -10
+    update_interval: 30s
+
+# =============================================================================
+#  CAPTEURS
+# =============================================================================
+sensor:
+  # --- Diagnostic modes -----------------------------------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Mode zone (CP320)"
+    address: 649                     # 0:Planification 1:Manuel 2:Antigel  (R/W)
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Mode courant zone"
+    address: 1108                    # 0:Planif 1:Manuel 2:Antigel 3:Temporaire 4:Vacances
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Fonction courante zone"
+    address: 1109                    # 0:Standby 1:Chauffage 2:Rafraichissement
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Autorisation chauffage (lecture)"
+    address: 500                     # AP016 - 0:Non 1:Oui  (R/W)
+    register_type: holding
+    value_type: U_WORD
+
+  # --- Statuts appareil : 0/0 au repos, 3/30 en chauffe (releve 28/09) ------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Statut appareil"
+    address: 411                     # AM012 — ENUM8
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Sous-statut appareil"
+    address: 412                     # AM014 — ENUM8
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Code alarme"
+    address: 390                     # INT16 — code d'alarme si condition d'alarme
+    register_type: holding
+    value_type: S_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  # --- Energie consommee estimee par la PAC (chauffage + ECS) ---------------
+  # Estimation interne de la regulation. La mesure de reference est
+  # desormais la Shelly Pro 3EM (sensor.pac_unite_exterieure_energie).
+  - platform: template
+    name: "PAC Energie totale consommee"
+    id: pac_energie_totale
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      float a = id(pac_e_conso_ch).state;
+      float b = id(pac_e_conso_ecs).state;
+      if (isnan(a)) a = 0;
+      if (isnan(b)) b = 0;
+      if (a + b <= 0) return NAN;
+      return a + b;
+
+  # --- Type de zone par circuit ---------------------------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type zone 2"
+    address: 1152
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type zone 3"
+    address: 1664
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type zone 4"
+    address: 2176
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type zone 1"
+    address: 640
+    register_type: holding
+    value_type: U_WORD
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Sonde exterieure raccordee"
+    address: 7153                    # NM026 - registre CASCADE uniquement :
+                                     # 255 = valeur attendue sur un appareil seul.
+    register_type: holding
+    value_type: U_WORD
+
+  # --- Sources alternatives (onglet MainControlMonitoring) ------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Depart appareil (alt)"
+    address: 273                     # Appliance Flow Temperature - INT16 0,01 C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Retour appareil (alt)"
+    address: 274                     # Appliance Return Temperature - INT16 0,01 C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  # --- Circuit cote PAC -----------------------------------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Depart cote PAC"
+    id: pac_t_depart_hp
+    address: 403                     # HM001 - INT16, 0,01 C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Retour cote PAC"
+    id: pac_t_retour_hp
+    address: 404                     # HM002 - INT16, 0,01 C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  # --- Températures --------------------------------------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Température extérieure PAC"
+    id: pac_t_ext
+    address: 384                     # AM027 — INT16, 0,01 °C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};   // donnee indisponible
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Température départ"
+    id: pac_t_depart
+    address: 400                     # AM016 — INT16, 0,01 °C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};   // donnee indisponible
+          return x * 0.01f;
+
+  # AM018 (401) n'est pas publie par cette PAC : copie de HM002 (404).
+  - platform: template
+    name: "Température retour"
+    id: pac_t_retour
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      return id(pac_t_retour_hp).state;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Consigne départ chauffage"
+    address: 406                     # PM002 — UINT16, 0,01 °C
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};   // donnee indisponible
+          return x * 0.01f;
+
+  - platform: template
+    name: "Delta T circuit"
+    id: pac_delta_t
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(pac_t_depart_hp).state) || isnan(id(pac_t_retour_hp).state)) return NAN;
+      return id(pac_t_depart_hp).state - id(pac_t_retour_hp).state;
+
+  # --- Chaleur produite (moitie thermique du COP reel) ----------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Debit circuit"
+    id: pac_debit
+    address: 410                     # AM056 — UINT16, 0,01 l/min
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "L/min"
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};   // donnee indisponible
+          return x * 0.01f;
+
+  # Puissance thermique = debit (kg/s) x Cp eau (4,186 kJ/kg.K) x delta T
+  # soit debit (l/min) x delta T x 0,06977 en kW.
+  # La puissance electrique vient de la Shelly : le COP est calcule dans HA.
+  - platform: template
+    name: "PAC Puissance thermique (calculee)"
+    id: pac_p_thermique
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      float q = id(pac_debit).state;
+      float dt = id(pac_delta_t).state;
+      if (isnan(q) || isnan(dt)) return NAN;
+      float p = q * dt * 0.06977f;
+      return p > 0 ? p : 0.0f;
+
+  # 2026-11-17 : version SIGNEE, en parallele de la precedente (inchangee,
+  # car elle alimente l'integrale "Chaleur produite"). Negative quand le
+  # retour est plus chaud que le depart : chaleur prelevee au circuit
+  # (degivrage). Debit hors 0-100 L/min ou temperatures absentes -> NAN.
+  # Eau pure supposee : 4,186 kJ/kg.K et 1 kg/L (0,06977 = 4,186 / 60).
+  - platform: template
+    name: "PAC Puissance thermique signee"
+    id: pac_p_thermique_signee
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      float q = id(pac_debit).state;
+      float dt = id(pac_delta_t).state;
+      if (isnan(q) || isnan(dt) || q < 0 || q > 100) return NAN;
+      return q * dt * 0.06977f;
+
+  # 2026-11-17 : age du dernier signal de vie HA (minutes)
+  - platform: template
+    name: "PAC Signal de vie HA (age)"
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    update_interval: 60s
+    entity_category: diagnostic
+    lambda: |-
+      if (id(dernier_signal_ha) == 0) return NAN;
+      return (millis() - id(dernier_signal_ha)) / 60000.0f;
+
+  # 2026-11-17 : COP instantane natif HM031, registre 462 (feuille
+  # Boiler(Appliance), GTW-08 >= 1.03 ; passerelle lue en 0x0103). UINT16,
+  # resolution 0,001. 65535 = indisponible. Le bloc Hybrid 9230 ne donne
+  # rien (65535) sur cette installation. Valeur brute : capteur DIAG 462.
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC COP natif (HM031)"
+    id: pac_cop_natif
+    address: 462
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    state_class: measurement
+    accuracy_decimals: 2
+    filters:
+      - lambda: |-
+          if (x >= 65535) return {};
+          return x * 0.001f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Puissance relative"
+    address: 272                     # Actual power output — UINT8, %
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Pression circuit"
+    address: 409                     # AM019 — UINT8, 0,1 bar
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == 255) return {};   // donnee indisponible
+          return x * 0.1f;
+
+  # --- Bornes de fonctionnement (lecture seule) -----------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC T ext blocage appoint (HP000)"
+    address: 487                     # HP000 — INT16, 0,01 °C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC T ext mini arret PAC (HP051)"
+    address: 489                     # HP051 — INT16, 0,01 °C
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Delai demarrage appoint (HP030)"
+    address: 488                     # HP030 — UINT16, minutes
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};
+          return x;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC T ext limite haute chauffage (AP073)"
+    address: 386                     # AP073 — UINT16, 0,01 °C (30,5 = desactive)
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};
+          return x * 0.01f;
+
+  # --- Compteurs d'energie estimes par la regulation ------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Énergie consommée chauffage"
+    address: 433                     # AC005 - UINT32, kWh
+    reuse_previous_range: false
+    id: pac_e_conso_ch
+    register_type: holding
+    value_type: U_DWORD
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Énergie consommée ECS"
+    address: 435                     # AC006 — UINT32, kWh
+    id: pac_e_conso_ecs
+    register_type: holding
+    value_type: U_DWORD
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Énergie produite chauffage"
+    address: 445                     # AC008 — UINT32, kWh
+    reuse_previous_range: false
+    register_type: holding
+    value_type: U_DWORD
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Énergie produite ECS"
+    address: 447                     # AC009 — UINT32, kWh
+    register_type: holding
+    value_type: U_DWORD
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+
+  # --- Compteurs d'usure ---------------------------------------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Démarrages compresseur"
+    address: 419                     # PC002 — UINT32
+    reuse_previous_range: false
+    register_type: holding
+    value_type: U_DWORD
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Heures de fonctionnement"
+    address: 421                     # PC003 — UINT32, heures
+    register_type: holding
+    value_type: U_DWORD
+    unit_of_measurement: "h"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Code erreur PAC"
+    id: pac_code_erreur
+    address: 277                     # 65535 = pas d'erreur
+    reuse_previous_range: false
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  # --- Ajouts du 2026-11-12 : registres valides par le test du jour -----------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Consigne depart systeme (HM003)"
+    address: 458                     # HM003 - UINT16, 0,01 C
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Vitesse circulateur (AM010)"
+    address: 459                     # AM010 - UINT16, 0,001 (1000 = 100 %)
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "%"
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};
+          return x * 0.1f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Type de demande interne"
+    address: 418                     # 0 aucune, 7 chauffage, 8 rafraichissement
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Heures sous tension (AC001)"
+    address: 431                     # AC001 - UINT32, heures
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    unit_of_measurement: "h"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Demarrages circulateur (AC027)"
+    address: 493                     # AC027 - UINT32
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  # Table de decouverte du GTW-08 : 0 zone vue le 2026-11-12 (d'ou les
+  # registres de zone et de sonde exterieure vides).
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "GTW-08 Nombre de cartes"
+    address: 128
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "GTW-08 Nombre de zones"
+    address: 189
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  # --- Zone 1 (decouverte par le GTW-08 le 2026-11-13) -----------------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Temperature depart (CM040)"
+    address: 1100
+    register_type: holding
+    value_type: S_WORD
+    reuse_previous_range: false
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Consigne depart (CM070)"
+    address: 1101
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == 65535) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Consigne ambiance (CM190)"
+    address: 1102
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.1f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Temperature exterieure (CM210)"
+    address: 1103
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Temperature ambiance (CM030)"
+    address: 1104
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.1f;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Zone 1 Temperature ambiance fine (CM260)"
+    address: 1105
+    register_type: holding
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - lambda: |-
+          if (x == -32768 || x == -1) return {};
+          return x * 0.01f;
+
+  # =========================================================================
+  #  DIAGNOSTIC 2026-11-17 (audit) - VALEURS BRUTES, LECTURE SEULE (fonction 03)
+  #  Une lecture isolee par registre (reuse_previous_range: false) : un
+  #  registre non supporte ne fait pas echouer les lectures voisines.
+  #  Interpretation : 'unknown' = aucune reponse ; 65535 / 0xFFFFFFFF ou
+  #  32768 = code d'indisponibilite ; autre = mesure. Mot de poids fort en
+  #  premier pour les 32 bits (U_DWORD). A retirer ou convertir apres releve.
+  # =========================================================================
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 11 GTW-08 type d'appareil (brut)"
+    address: 11  # DeviceInformationGtw08, UINT16
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 12 GTW-08 AP059 mapping alternatif (brut)"
+    address: 12  # UINT8, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 129 Carte 1 type (brut)"
+    address: 129  # 0xZZYY
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 130 Carte 1 version logicielle (brut)"
+    address: 130  # 0x2001 = SW02.01
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 131 Carte 1 version table de parametres (brut)"
+    address: 131
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 132 Carte 1 version materielle (brut)"
+    address: 132
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 135 Carte 2 type (brut)"
+    address: 135
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 136 Carte 2 version logicielle (brut)"
+    address: 136
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 141 Carte 3 type (brut)"
+    address: 141
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 142 Carte 3 version logicielle (brut)"
+    address: 142
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 147 Carte 4 type (brut)"
+    address: 147
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 148 Carte 4 version logicielle (brut)"
+    address: 148
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 275 Statut bits demande (brut)"
+    address: 275  # MainControlMonitoring, UINT8 bits
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 276 Statut special bits (brut)"
+    address: 276  # UINT8 bits
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 278 Priorite erreur (brut)"
+    address: 278  # ENUM8, 255 = aucune
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 279 Statut appareil 1 bits (brut)"
+    address: 279  # b1 PAC, b2 appoint 1, b3 appoint 2
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 280 Statut appareil 2 bits (brut)"
+    address: 280
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 401 Retour AM018 (brut)"
+    address: 401  # INT16 0,01 C
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 413 Puissance relative produite AM024 (brut)"
+    address: 413  # UINT16 0,0001
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 423 Appoint 1 demarrages AC030 (brut)"
+    address: 423  # UINT32
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 425 Appoint 1 heures AC028 (brut)"
+    address: 425  # UINT32
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 427 Appoint 2 demarrages AC031 (brut)"
+    address: 427  # UINT32
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 429 Appoint 2 heures AC029 (brut)"
+    address: 429  # UINT32
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 439 Energie consommee annee (brut)"
+    address: 439  # UINT32 kWh, v1.02
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 441 Energie consommee appoint AC018 (brut)"
+    address: 441  # UINT32 kWh, v1.02
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 443 Energie delivree annee (brut)"
+    address: 443  # UINT32 kWh, v1.02
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 451 Energie delivree appoint AC019 (brut)"
+    address: 451  # UINT32 kWh, v1.02
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    skip_updates: 10
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 456 Courant unite exterieure HM062 (brut)"
+    address: 456  # UINT16 0,1 A, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 457 Mode unite exterieure (brut)"
+    address: 457  # UINT16, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 460 Puissance AM047 (brut)"
+    address: 460  # UINT32 0,01 kW, v1.02
+    register_type: holding
+    value_type: U_DWORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 462 COP instantane HM031 (brut)"
+    address: 462  # Boiler(Appliance), UINT16 0,001, v1.03
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 463 Seuil COP HM032 (brut)"
+    address: 463  # UINT16 0,001, v1.03
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 9200 Bloc hybride depart AM016 (brut)"
+    address: 9200  # Hybrid, INT16 0,01 C, v1.02 : test de reponse du bloc
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 9221 Bloc hybride HP061 (brut)"
+    address: 9221  # ENUM8, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 9230 COP instantane HM031 (brut)"
+    address: 9230  # Hybrid, UINT16 0,001, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "DIAG 9231 Seuil COP HM032 (brut)"
+    address: 9231  # UINT16 0,001, v1.02
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+# =============================================================================
+#  ÉTATS
+# =============================================================================
+binary_sensor:
+  - platform: template
+    name: "Défaut PAC"
+    device_class: problem
+    lambda: |-
+      if (isnan(id(pac_code_erreur).state)) return {};
+      return id(pac_code_erreur).state != 65535;
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Dégivrage en cours"
+    address: 481                     # HM009 — 0: Non, 1: Oui
+    register_type: holding
+    entity_category: diagnostic
+
+  # --- Etats binaires (registres 279 / 280), ajout 2026-11-12 ---------------
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Compresseur actif (279)"
+    address: 279                     # Appliance status 1, bit 1
+    register_type: holding
+    bitmask: 0x02
+    reuse_previous_range: false
+    device_class: running
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Circulateur actif (280)"
+    address: 280                     # Appliance status 2, bit 0
+    register_type: holding
+    bitmask: 0x01
+    device_class: running
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Chauffage actif (280)"
+    address: 280                     # Appliance status 2, bit 5
+    register_type: holding
+    bitmask: 0x20
+    device_class: running
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Appoint 1 declare (279 bit 2)"
+    address: 279
+    register_type: holding
+    bitmask: 0x04
+    entity_category: diagnostic
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Appoint 2 declare (279 bit 3)"
+    address: 279
+    register_type: holding
+    bitmask: 0x08
+    entity_category: diagnostic
+
+# =============================================================================
+#  PARAMÈTRES MODIFIABLES
+#  HP054 : seuil de COP. Sans effet tant que HP061 = 0 (mode hybride aucun),
+#  conserve car l'automatisation seuil_cop_pac_recalcul l'ecrit encore.
+# =============================================================================
+number:
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "Seuil COP autorisation PAC"
+    address: 472                     # HP054 — UINT16, 0,01, R/W
+    register_type: holding
+    value_type: U_WORD
+    min_value: 1.0
+    max_value: 5.0
+    step: 0.1
+    multiply: 100
+    entity_category: config
+    mode: box
+
+  # --- Mode de la zone 1 - CP320 (2026-11-27) -------------------------------
+  # Levier de coupure de la PAC quand le poele suffit. AP016 (registre 500)
+  # ne la stoppe pas : la demande de chauffe est shuntee en dur sur le bornier
+  # (R-Bus, BL1, BL2), donc la PAC chauffe des que sa courbe de chauffe le
+  # reclame. Diagnostic du 27/11 : 21 kWh consommes dans la nuit du 26 au 27
+  # avec AP016 a 0 sans interruption et le switch HA a off. Voir le document
+
+  # En Antigel (2) la zone ne demande plus rien et le hors-gel reste assure.
+  # HA ecrit 2 quand binary_sensor.pac_bloquee_par_le_poele passe a on, 1 sinon.
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Mode zone 1 consigne"
+    id: pac_mode_zone
+    address: 649                     # CP320 - 0:Planif 1:Manuel 2:Antigel (R/W)
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0
+    max_value: 2
+    step: 1
+    entity_category: config
+    mode: box
+
+  # --- Mode de repli en cas de perte Modbus (onglet BMS) --------------------
+  # Configuration posee une fois depuis HA, persistee dans la PAC.
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Repli - mode demande (21020)"
+    address: 21020
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0
+    max_value: 1
+    step: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Repli - strategie (21021)"
+    address: 21021
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0
+    max_value: 2
+    step: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Repli - duree maintien min (21022)"
+    address: 21022
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0
+    max_value: 255
+    step: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Repli - type demande (21025)"
+    address: 21025
+    register_type: holding
+    value_type: U_WORD
+    min_value: 0
+    max_value: 2
+    step: 1
+
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Repli - consigne temperature C (21024)"
+    address: 21024
+    register_type: holding
+    value_type: S_WORD
+    min_value: 5
+    max_value: 30
+    step: 1
+
+  # --- Reinitialisation de la table de decouverte du GTW-08 -----------------
+  # Ecrire 90 (0x5A) relance la decouverte des cartes et des zones. Ne rien
+  # ecrire d'autre. Revient a 0 une fois l'ordre execute.
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "GTW-08 Reset decouverte (ecrire 90)"
+    address: 200
+    register_type: holding
+    value_type: U_WORD
+    reuse_previous_range: false
+    min_value: 0
+    max_value: 90
+    step: 90
+    mode: box
+    entity_category: config
+
+# =============================================================================
+#  MISE EN SERVICE — procédure de diagnostic
+# -----------------------------------------------------------------------------
+#  1. Aucun capteur ne remonte (timeouts) : inverser A/B du RS485, verifier
+#     l'adresse esclave et la vitesse (9600, parfois 19200).
+#  2. Valeurs toutes decalees d'un cran : retirer 1 a chaque "address:".
+
+# =============================================================================
+
+# --- Commande de la PAC -----------------------------------------------------
+# AP016 : autorisation du traitement de la demande de chauffage.
+# OFF = la PAC ne repond plus a la demande de chauffe ; son hors-gel interne
+# reste actif.
+switch:
+  - platform: modbus_controller
+    modbus_controller_id: gtw08
+    name: "PAC Autorisation chauffage"
+    id: pac_autorisation
+    address: 500
+    register_type: holding
+    bitmask: 1
+    restore_mode: RESTORE_DEFAULT_ON
+
+  # Interrupteur maitre de la saison de chauffe : vit sur l'ESP, memorise en
+  # flash, OFF par defaut. Tant qu'il est OFF, ni HA ni le filet de securite
+  # ne mettent jamais la PAC en route.
+  - platform: template
+    name: "Saison de chauffe"
+    id: saison_chauffe
+    icon: "mdi:radiator"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# =============================================================================
+#  FILET DE SECURITE — double cerveau (2026-09-28)
+# -----------------------------------------------------------------------------
+#  HA injoignable depuis 15 min, saison de chauffe ouverte et AP016 coupe ->
+#  l'ESP remet AP016 a ON et la PAC reprend sa regulation autonome.
+#  Le repli GTW-08 (21020-21025) ne couvre que la perte du Modbus.
+# =============================================================================
+globals:
+  - id: derniere_connexion_ha
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # 2026-11-17 : dernier signal de vie de la regulation HA (millis)
+  - id: dernier_signal_ha
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+# =============================================================================
+#  FILET DE SECURITE (revu le 2026-11-17)
+# -----------------------------------------------------------------------------
+#  Avant : base sur api.connected seul. Une regulation HA en panne avec l'API
+#  toujours connectee (automatisation desactivee, moteur bloque) n'etait PAS
+#  detectee. Desormais : saison de chauffe ON + AP016 coupe + aucun signal de
+#  vie HA depuis 15 min (API deconnectee, ou API connectee sans signal) ->
+#  l'ESP remet AP016 a ON et la PAC reprend sa regulation autonome.
+#  Au demarrage de l'ESP, le delai de 15 min court depuis le demarrage.
+#  Autres replis, inchanges : interrupteur maitre "Saison de chauffe" (OFF =
+#  jamais de remise a ON) ; repli interne GTW-08 sur perte du Modbus
+#  (registres 21020-21025 : demande de repli temporaire, 30 min, 20 C).
+#  Note : au redemarrage, l'ESP reecrit AP016 dans son dernier etat memorise
+#  (restore_mode RESTORE_DEFAULT_ON du switch Modbus).
+# =============================================================================
+interval:
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            api.connected:
+          then:
+            - lambda: 'id(derniere_connexion_ha) = millis();'
+      - if:
+          condition:
+            lambda: |-
+              return id(saison_chauffe).state
+                  && !id(pac_autorisation).state
+                  && (millis() - id(dernier_signal_ha)) > 900000UL;
+          then:
+            - switch.turn_on: pac_autorisation
+            - logger.log:
+                level: WARN
+                format: "Aucun signal de vie de la regulation HA depuis 15 min : autorisation chauffage PAC forcee a ON"
+      # 2026-11-27 : meme filet pour le mode de zone. HA qui ecrit Antigel (2)
+      # puis tombe laisserait la maison sans chauffage : on remet Manuel (1).
+      - if:
+          condition:
+            lambda: |-
+              return id(saison_chauffe).state
+                  && id(pac_mode_zone).state > 1.5f
+                  && (millis() - id(dernier_signal_ha)) > 900000UL;
+          then:
+            - number.set:
+                id: pac_mode_zone
+                value: 1
+            - logger.log:
+                level: WARN
+                format: "HA muet depuis 15 min : mode de zone PAC remis a Manuel"
